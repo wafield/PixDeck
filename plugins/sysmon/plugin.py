@@ -1,29 +1,28 @@
 #!/usr/bin/env python3
 """sysmon — 系统监控 -> 像素时钟 DIY "sysmon"（插件）
 
-监控本机, 或局域网内另一台装了探针的机器(如 NAS): 在「远程地址」选项填那台机器的 IP:端口即可。
+监控本机(NAS / Linux 通过 /proc/stat 与 /proc/meminfo 采集 CPU 与内存), 或局域网内另一台装了探针的机器。
 两种显示(面板"显示"下拉可实时切换):
-  bar   — 全屏轮播 CPU/RAM/GPU/DSK: 白标签 + 染色数值(右对齐) + 右侧 7x10 负载柱。
+  bar   — 全屏轮播 CPU / RAM: 白标签 + 染色数值(右对齐) + 右侧 7x10 负载柱。
   chart — CPU 走势图: 左侧染色数值 + 右侧 draw 折线(最近 ~30 个采样, 每 tick 滚动)。
-颜色按负载: <50 绿 / <80 黄 / >=80 红。本机数据源(免 sudo): top / vm_stat / ioreg / df;
-远程数据源: 目标机上运行的 agent.py(同目录, 纯标准库探针, 见 README)。
+颜色按负载: <50 绿 / <80 黄 / >=80 红。
 
 单独运行: python3 plugins/sysmon/plugin.py [--device IP] [--interval 5] [--dry-run] [--once]
 """
-import os, sys, re, json, subprocess, time, urllib.request
+import os, sys, json, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import pixbar_core as core
 
 APP = "sysmon"
 NAME = "系统监控"
 GROUP = "信息"
-DESC = "系统监控:本机或局域网内另一台机器(装探针)的 CPU/内存/GPU/磁盘,柱状图或 CPU 走势图。"
+DESC = "系统监控：通过 Linux /proc 监控本机(NAS)的 CPU/内存，柱状图或 CPU 走势图。"
 DEFAULT_INTERVAL = 5
-ITEMS = ["CPU", "RAM", "GPU", "DSK"]
+ITEMS = ["CPU", "RAM"]
 WHITE = "#FFFFFF"
 OPTIONS = [
     {"key": "display", "label": "显示", "default": "bar",
-     "choices": [["bar", "柱子(轮播全部)"], ["chart", "CPU 走势图"]]},
+     "choices": [["bar", "柱子(轮播 CPU/RAM)"], ["chart", "CPU 走势图"]]},
     {"key": "remote", "label": "远程地址(留空=本机)", "type": "text", "default": ""},
 ]
 
@@ -31,50 +30,42 @@ _REMOTE = ""                              # 当前远程地址(run_loop 按选�
 _NOSNAP = object()                        # 哨兵: 区分"未传快照(需现拉)" 与 "已拉但失败(None, 勿重拉)"
 
 
-# ---- 本机采集(macOS, 免 sudo) ----
-def sh(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=15).stdout
+# ---- 本机采集(Linux /proc) ----
+def _read_proc_stat(path):
+    with open(path, encoding="utf-8") as f:
+        v = list(map(int, f.readline().split()[1:]))
+    idle = v[3] + (v[4] if len(v) > 4 else 0)        # idle + iowait
+    return sum(v), idle
 
 
-def get_cpu():
+def get_cpu(proc_stat="/proc/stat", sample_delay=0.25):
     try:
-        line = [l for l in sh(["top", "-l", "2", "-n", "0"]).splitlines() if "CPU usage" in l][-1]
-        return int(round(100 - float(re.search(r"([\d.]+)%\s*idle", line).group(1))))
+        t1, i1 = _read_proc_stat(proc_stat)
+        time.sleep(sample_delay)
+        t2, i2 = _read_proc_stat(proc_stat)
+        dt, di = t2 - t1, i2 - i1
+        return int(round(100 * (dt - di) / dt)) if dt > 0 else None
     except Exception:
         return None
 
 
-def get_ram():
+def get_ram(proc_meminfo="/proc/meminfo"):
     try:
-        total = int(sh(["sysctl", "-n", "hw.memsize"]))
-        vm = sh(["vm_stat"])
-        psize = int(re.search(r"page size of (\d+) bytes", vm).group(1))
-        def pages(label):
-            m = re.search(label + r":\s+(\d+)\.", vm)
-            return int(m.group(1)) if m else 0
-        used = (pages("Pages active") + pages("Pages wired down")
-                + pages("Pages occupied by compressor")) * psize
-        return int(round(used / total * 100))
+        info = {}
+        with open(proc_meminfo, encoding="utf-8") as f:
+            for line in f:
+                k, _, rest = line.partition(":")
+                parts = rest.split()
+                if parts:
+                    info[k] = int(parts[0])
+        total = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", info.get("MemFree", 0))
+        return int(round(100 * (total - avail) / total)) if total > 0 else None
     except Exception:
         return None
 
 
-def get_gpu():
-    try:
-        out = sh(["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
-        return int(re.search(r'"Device Utilization %"=(\d+)', out).group(1))
-    except Exception:
-        return None
-
-
-def get_dsk():
-    try:
-        return int(re.search(r"(\d+)%", sh(["df", "-k", "/"]).splitlines()[-1]).group(1))
-    except Exception:
-        return None
-
-
-GETTERS = {"CPU": get_cpu, "RAM": get_ram, "GPU": get_gpu, "DSK": get_dsk}
+GETTERS = {"CPU": get_cpu, "RAM": get_ram}
 
 
 # ---- 远程采集(向目标机的 agent.py 拉 JSON) ----
@@ -88,19 +79,20 @@ def fetch_remote(remote):
     try:
         with urllib.request.urlopen("http://" + hp + "/", timeout=4) as r:
             d = json.load(r)
-        return {"CPU": d.get("cpu"), "RAM": d.get("ram"), "GPU": d.get("gpu"), "DSK": d.get("dsk")}
+        return {"CPU": d.get("cpu"), "RAM": d.get("ram")}
     except Exception:
         return None
 
 
 def read_value(label, remote, snap=_NOSNAP):
-    """取一个指标: remote 非空用远程快照, 否则本机命令。snap 缺省(frame_for/push_once)时现拉一次;
+    """取一个指标: remote 非空用远程快照, 否则本机 /proc。snap 缺省(frame_for/push_once)时现拉一次;
     run_loop 已每 tick 拉过一次会把 snap 传进来(即便是 None=失败), 避免对挂掉的探针重复重拉。"""
     if remote:
         if snap is _NOSNAP:
             snap = fetch_remote(remote)
         return snap.get(label) if snap else None
-    return GETTERS[label]()
+    getter = GETTERS.get(label)
+    return getter() if getter else None
 
 
 # ---- 渲染 ----
@@ -170,7 +162,7 @@ def chart_frame(hist, interval):
 
 
 def run_loop(device, interval, stop=None, log=print, dry_run=False, once=False, options=None):
-    """display=bar: 轮播 CPU/RAM/GPU/DSK 柱; display=chart: CPU 走势图滚动。
+    """display=bar: 轮播 CPU/RAM 柱; display=chart: CPU 走势图滚动。
     remote 非空时改为监控该地址的机器。两个选项都可在面板热切换。"""
     global _REMOTE
     options = options or {}

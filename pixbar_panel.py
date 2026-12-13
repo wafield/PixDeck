@@ -210,7 +210,7 @@ PLUGINS = {m.APP: m for m in _ALL if not getattr(m, "ATTACH", False)}        # �
 ATTACH_TYPES = {m.APP: m for m in _ALL if getattr(m, "ATTACH", False)}       # 附属推送类型(模板)
 
 DEFAULT_CLOCK_APP = "matrixclock"
-PINNED_APPS = ["matrixclock", "weather"]
+PINNED_APPS = ["matrixclock", "weather", "stock", "sysmon"]
 AUTO_START_APPS = ["agent"]
 
 
@@ -722,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def bootstrap_pinned_apps(device):
-    """按固定顺序置顶常驻插件 (#1 matrixclock, #2 weather) 并启动临时自管插件 (agent)。"""
+    """按固定顺序置顶常驻插件 (#1 matrixclock, #2 weather, #3 stock, #4 sysmon) 并启动临时自管插件 (agent)。"""
     if not device and core._transport.get("mode") != "mqtt":
         return
     for app in PINNED_APPS:
@@ -731,7 +731,7 @@ def bootstrap_pinned_apps(device):
             continue
         r.push_once(device, 0)
         r.start(device, r.interval)
-        time.sleep(0.15)
+        time.sleep(0.25)
     try:
         core.switch_diy_app(device, DEFAULT_CLOCK_APP)
     except Exception:
@@ -763,12 +763,16 @@ def main():
     # 启动时清掉设备上本工具插件的残留组件(都处于"未运行"状态), 使 DIY 组件显示与开关一致
     if Handler.device:
         cl = device_get(Handler.device, "/api/customList")
+        deleted = False
         for name in (cl or {}).get("apps", []):
             if name in PLUGINS:
                 try:
                     core.push(Handler.device, name, {}, force=True)
+                    deleted = True
                 except Exception:
                     pass
+        if deleted:
+            time.sleep(0.2)
     if not args.no_autostart and (Handler.device or tcfg.get("transport") == "mqtt"):
         bootstrap_pinned_apps(Handler.device)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

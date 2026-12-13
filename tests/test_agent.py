@@ -29,6 +29,8 @@ def _load_module(name: str, rel_path: str):
 hook = _load_module("pixdeck_agent_hook", os.path.join("plugins", "agent", "hook.py"))
 agent_plugin = _load_module("pixdeck_agent_plugin", os.path.join("plugins", "agent", "plugin.py"))
 weather_plugin = _load_module("pixdeck_weather_plugin", os.path.join("plugins", "weather", "plugin.py"))
+stock_plugin = _load_module("pixdeck_stock_plugin", os.path.join("plugins", "stock", "plugin.py"))
+sysmon_plugin = _load_module("pixdeck_sysmon_plugin", os.path.join("plugins", "sysmon", "plugin.py"))
 
 
 class TestAgentHook(unittest.TestCase):
@@ -321,6 +323,8 @@ class TestCoreAndPinning(unittest.TestCase):
         fake_runners = {
             "matrixclock": _FakeRunner("matrixclock"),
             "weather": _FakeRunner("weather"),
+            "stock": _FakeRunner("stock"),
+            "sysmon": _FakeRunner("sysmon"),
             "agent": _FakeRunner("agent"),
         }
         with mock.patch.object(panel, "RUNNERS", fake_runners), \
@@ -335,6 +339,10 @@ class TestCoreAndPinning(unittest.TestCase):
                 ("start", "matrixclock"),
                 ("push_once", "weather"),
                 ("start", "weather"),
+                ("push_once", "stock"),
+                ("start", "stock"),
+                ("push_once", "sysmon"),
+                ("start", "sysmon"),
                 ("switch", "matrixclock"),
                 ("start", "agent"),
             ],
@@ -477,6 +485,29 @@ class TestCoreAndPinning(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 core.clear_remote_agent_states()
+
+    def test_stock_items_exclude_msft(self):
+        self.assertEqual(stock_plugin.ITEMS, ["AAPL", "GOOGL", "NVDA"])
+        self.assertNotIn("MSFT", stock_plugin.LOGO_FILES)
+        self.assertEqual(set(stock_plugin.LOGO_FILES.keys()), {"AAPL", "GOOGL", "NVDA"})
+
+    def test_sysmon_proc_cpu_and_ram_only(self):
+        self.assertEqual(sysmon_plugin.ITEMS, ["CPU", "RAM"])
+        self.assertEqual(set(sysmon_plugin.GETTERS.keys()), {"CPU", "RAM"})
+        self.assertFalse(hasattr(sysmon_plugin, "get_gpu"))
+        self.assertFalse(hasattr(sysmon_plugin, "get_dsk"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem_path = Path(tmp) / "meminfo"
+            mem_path.write_text(
+                "MemTotal:       1000000 kB\nMemFree:         200000 kB\nMemAvailable:    600000 kB\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(sysmon_plugin.get_ram(proc_meminfo=str(mem_path)), 40)
+
+        with mock.patch.object(sysmon_plugin, "_read_proc_stat", side_effect=[(1000, 600), (1100, 675)]), \
+                mock.patch.object(sysmon_plugin.time, "sleep"):
+            self.assertEqual(sysmon_plugin.get_cpu(proc_stat="/proc/stat", sample_delay=0.01), 25)
 
 
 if __name__ == "__main__":
