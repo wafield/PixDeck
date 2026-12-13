@@ -174,3 +174,66 @@ class TestPanelTransportConfig(unittest.TestCase):
         self.assertEqual(vb("169.254.169.254"), "")               # 元数据/链路本地挡住
         self.assertEqual(self.panel.valid_device("127.0.0.1"), "")  # 设备仍禁环回(不受影响)
 
+
+class _StubSubscriberBroker:
+    """接受一个 SUBSCRIBE 后立即下发一条 PUBLISH 并等待断开。"""
+    def __init__(self, topic, payload):
+        self.topic = topic
+        self.payload = payload
+        self.srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        self.srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.port = self.srv.getsockname()[1]
+        self.sub_pkt = None
+        self.t = _threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def _recv_exact(self, c, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = c.recv(n - len(buf))
+            if not chunk:
+                return buf
+            buf += chunk
+        return buf
+
+    def _recv_remlen(self, c):
+        mult, val = 1, 0
+        while True:
+            b = c.recv(1)[0]
+            val += (b & 0x7F) * mult
+            if not (b & 0x80):
+                return val
+            mult *= 128
+
+    def _run(self):
+        c, _ = self.srv.accept()
+        self.srv.close()
+        c.recv(1); rl = self._recv_remlen(c); self._recv_exact(c, rl)   # CONNECT
+        c.sendall(b"\x20\x02\x00\x00")                                 # CONNACK
+        b0 = c.recv(1); rl = self._recv_remlen(c); body = self._recv_exact(c, rl)
+        self.sub_pkt = b0 + mq._remlen(rl) + body
+        c.sendall(b"\x90\x03\x00\x01\x00")                             # SUBACK
+        c.sendall(mq.encode_publish(self.topic, self.payload, retain=False))
+        c.close()
+
+
+class TestSubscriber(unittest.TestCase):
+    def test_subscriber_receives_publish(self):
+        b = _StubSubscriberBroker("ulanzi_2c9d/getBase", '{"ip":"192.168.1.166"}')
+        got = []
+        ev = _threading.Event()
+
+        def on_msg(topic, payload, retain):
+            got.append((topic, payload, retain))
+            ev.set()
+
+        sub = mq.MqttSubscriber("127.0.0.1", b.port, topics=["ulanzi_2c9d/getBase"], on_message=on_msg)
+        sub.start()
+        self.assertTrue(ev.wait(timeout=3))
+        sub.stop()
+        b.t.join(timeout=2)
+        self.assertEqual(got, [("ulanzi_2c9d/getBase", b'{"ip":"192.168.1.166"}', False)])
+        self.assertEqual(b.sub_pkt[0], 0x82)
+

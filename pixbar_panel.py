@@ -8,11 +8,12 @@
   python3 pixbar_panel.py                 # 启动后浏览器开 http://127.0.0.1:8000
   python3 pixbar_panel.py --device <IP> --port 8000
 """
-import argparse, ipaddress, json, os, threading, time, urllib.request
+import argparse, ipaddress, json, os, re, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
 import pixbar_core as core
+import pixbar_mqtt as mq
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIST = os.path.join(HERE, "web", "dist")
@@ -64,13 +65,109 @@ def save_transport(t):
     _save_config(d)
 
 
+_mqtt_sub = None
+_mqtt_sub_lock = threading.Lock()
+_no_autostart = False
+_repin_lock = threading.Lock()
+_last_repin_at = 0.0
+RELAY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def _schedule_repin(delay=1.5):
+    """设备 MQTT 上线时防抖重钉常驻组件(至少间隔 10s)。"""
+    global _last_repin_at
+    now = time.monotonic()
+    with _repin_lock:
+        if now - _last_repin_at < 10.0:
+            return
+        _last_repin_at = now
+
+    def _run():
+        time.sleep(delay)
+        bootstrap_pinned_apps(Handler.device)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _handle_mqtt_message(topic, payload, retain):
+    """处理 MQTT 订阅消息: 设备 IP 自动发现、重启重钉、远程 Agent 状态、亮度中继。"""
+    prefix = str(core._transport.get("prefix") or "").strip()
+    if prefix and topic == f"{prefix}/getBase":
+        try:
+            d = json.loads(payload.decode("utf-8", errors="replace"))
+        except Exception:
+            return
+        if isinstance(d, dict):
+            ip = valid_device(d.get("ip", ""))
+            if ip and ip != Handler.device:
+                Handler.device = ip
+                save_device(ip)
+                print(f"[mqtt] discovered clock IP: {ip}")
+    elif prefix and topic == f"{prefix}/status":
+        if payload.strip() == b"online" and not _no_autostart:
+            _schedule_repin()
+    elif topic.startswith("pixdeck/agent/state/"):
+        host_id = topic.split("pixdeck/agent/state/", 1)[1]
+        try:
+            d = json.loads(payload.decode("utf-8", errors="replace"))
+        except Exception:
+            return
+        if isinstance(d, dict):
+            core.update_remote_agent_state(host_id, d)
+    elif topic == "pixdeck/clock/brightness":
+        raw = payload.decode("utf-8", errors="replace").strip()
+        level = raw
+        if raw.startswith("{"):
+            try:
+                level = str((json.loads(raw) or {}).get("level") or "").strip()
+            except Exception:
+                return
+        if level in ("low", "mid", "high"):
+            try:
+                core.set_brightness(Handler.device, level)
+            except Exception as e:
+                print(f"[mqtt] brightness set fail: {e}")
+
+
+def _stop_mqtt_subscriber():
+    global _mqtt_sub
+    with _mqtt_sub_lock:
+        if _mqtt_sub is not None:
+            _mqtt_sub.stop()
+            _mqtt_sub = None
+
+
+def _start_mqtt_subscriber(t):
+    global _mqtt_sub
+    _stop_mqtt_subscriber()
+    if t.get("transport") != "mqtt" or not t.get("broker"):
+        return
+    host, _, port = str(t.get("broker", "")).partition(":")
+    prefix = str(t.get("prefix", "")).strip()
+    topics = ["pixdeck/agent/state/#", "pixdeck/clock/brightness"]
+    if prefix:
+        topics.extend([f"{prefix}/getBase", f"{prefix}/status"])
+    sub = mq.MqttSubscriber(
+        host,
+        int(port) if port.isdigit() else 1883,
+        topics=topics,
+        on_message=_handle_mqtt_message,
+        username=t.get("mqtt_user") or None,
+        password=t.get("mqtt_pass") or None,
+    )
+    with _mqtt_sub_lock:
+        _mqtt_sub = sub
+    sub.start()
+
+
 def apply_transport(t):
-    """把持久化配置套用到 core(mqtt 时拆 broker host:port)。"""
+    """把持久化配置套用到 core(mqtt 时拆 broker host:port) 并管理 MQTT 订阅端。"""
     host, _, port = str(t.get("broker", "")).partition(":")
     core.configure_transport(mode=t.get("transport", "http"), broker_host=host,
                              broker_port=int(port) if port.isdigit() else 1883,
                              prefix=t.get("prefix", ""), username=t.get("mqtt_user") or None,
                              password=t.get("mqtt_pass") or None, retain=bool(t.get("retain")))
+    _start_mqtt_subscriber(t)
 
 
 def valid_device(s):
@@ -111,6 +208,10 @@ def valid_broker(s):
 _ALL = core.discover(os.path.join(HERE, "plugins"))
 PLUGINS = {m.APP: m for m in _ALL if not getattr(m, "ATTACH", False)}        # 主信息流插件
 ATTACH_TYPES = {m.APP: m for m in _ALL if getattr(m, "ATTACH", False)}       # 附属推送类型(模板)
+
+DEFAULT_CLOCK_APP = "matrixclock"
+PINNED_APPS = ["matrixclock", "weather"]
+AUTO_START_APPS = ["agent"]
 
 
 def apply_option(optspec, options, key, value):
@@ -203,6 +304,13 @@ class Runner:
         core.clear_preempt(self.mod.APP)               # 解除附属对本组件的抢占
         ts = time.strftime("%H:%M:%S")
         if device:                                     # 再从设备删除该 DIY 组件(空 body=删除), 不残留末帧
+            if (self.mod.APP not in PINNED_APPS
+                    and DEFAULT_CLOCK_APP in RUNNERS
+                    and RUNNERS[DEFAULT_CLOCK_APP].running()):
+                try:
+                    core.switch_diy_app(device, DEFAULT_CLOCK_APP)
+                except Exception:
+                    pass
             try:
                 core.push(device, self.mod.APP, {}, force=True)   # force: 即便正被抢占也要删掉
                 self._emit(f"{ts}  stopped & removed from device")
@@ -396,6 +504,7 @@ def device_status(device):
 
 class Handler(BaseHTTPRequestHandler):
     device = ""                          # 设备 IP: 启动时从配置载入, 或在界面齿轮里设置
+    bind_host = "127.0.0.1"
 
     def _send(self, code, body, ctype="application/json"):
         data = body if isinstance(body, bytes) else body.encode()
@@ -409,10 +518,17 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _host_ok(self):
-        """只接受 Host 指向本机的请求。防 DNS-rebinding: 即便恶意域名解析到 127.0.0.1,
-        浏览器仍会带上该域名作 Host, 这里据此拒绝, 不让外部网页驱动本地 API。"""
+        """校验 Host 头。默认仅本机; 若显式以 --host 0.0.0.0/LAN 绑定, 允许私网 IP 或简单内网主机名。"""
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-        return host in ("", "127.0.0.1", "localhost", "::1")
+        if host in ("", "127.0.0.1", "localhost", "::1"):
+            return True
+        if self.bind_host not in ("127.0.0.1", "localhost", "::1"):
+            try:
+                ip = ipaddress.ip_address(host)
+                return ip.is_private and not ip.is_link_local
+            except ValueError:
+                return bool(re.fullmatch(r"[A-Za-z0-9-]+(\.local)?", host))
+        return False
 
     def do_GET(self):
         if not self._host_ok():
@@ -478,6 +594,52 @@ class Handler(BaseHTTPRequestHandler):
             save_transport(t)
             apply_transport(t)
             return self._send(200, json.dumps({"ok": True, "transport": mode}))
+        # ---- 中继端点 (供局域网服务如 Home Assistant 复用 MQTT / 动态设备 IP) ----
+        if u.path == "/api/relay/custom":
+            name = (q.get("name") or [""])[0]
+            if not RELAY_NAME_RE.fullmatch(name):
+                return self._send(400, json.dumps({"ok": False, "error": "invalid app name"}))
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n < 0 or n > 65536:
+                    raise ValueError("bad length")
+                payload = {} if n == 0 else json.loads(self.rfile.read(n))
+                if not isinstance(payload, dict):
+                    raise ValueError("payload must be json object")
+            except Exception:
+                return self._send(400, json.dumps({"ok": False, "error": "bad json"}))
+            try:
+                core.push(Handler.device, name, payload, force=True)
+                return self._send(200, json.dumps({"ok": True, "name": name}))
+            except Exception as e:
+                return self._send(502, json.dumps({"ok": False, "error": str(e)}))
+        if u.path == "/api/relay/switch":
+            name = (q.get("name") or [""])[0]
+            if not RELAY_NAME_RE.fullmatch(name):
+                return self._send(400, json.dumps({"ok": False, "error": "invalid app name"}))
+            try:
+                core.switch_diy_app(Handler.device, name)
+                return self._send(200, json.dumps({"ok": True, "name": name}))
+            except Exception as e:
+                return self._send(502, json.dumps({"ok": False, "error": str(e)}))
+        if u.path == "/api/relay/brightness":
+            level = (q.get("level") or [""])[0].strip()
+            if not level:
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if 0 < n <= 4096:
+                        body = json.loads(self.rfile.read(n))
+                        if isinstance(body, dict):
+                            level = str(body.get("level") or "").strip()
+                except Exception:
+                    return self._send(400, json.dumps({"ok": False, "error": "bad json"}))
+            if level not in ("low", "mid", "high"):
+                return self._send(400, json.dumps({"ok": False, "error": "level must be low|mid|high"}))
+            try:
+                core.set_brightness(Handler.device, level)
+                return self._send(200, json.dumps({"ok": True, "level": level, "device": Handler.device}))
+            except Exception as e:
+                return self._send(502, json.dumps({"ok": False, "error": str(e)}))
         # ---- 画板整屏推送: body 为 JSON {pixels:[832], duration?} ----
         if u.path == "/api/canvas/push":
             try:
@@ -559,18 +721,45 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, json.dumps({"error": "not found"}))
 
 
+def bootstrap_pinned_apps(device):
+    """按固定顺序置顶常驻插件 (#1 matrixclock, #2 weather) 并启动临时自管插件 (agent)。"""
+    if not device and core._transport.get("mode") != "mqtt":
+        return
+    for app in PINNED_APPS:
+        r = RUNNERS.get(app)
+        if not r:
+            continue
+        r.push_once(device, 0)
+        r.start(device, r.interval)
+        time.sleep(0.15)
+    try:
+        core.switch_diy_app(device, DEFAULT_CLOCK_APP)
+    except Exception:
+        pass
+    for app in AUTO_START_APPS:
+        r = RUNNERS.get(app)
+        if r and not r.running():
+            r.start(device, r.interval)
+
+
 def main():
+    global _no_autostart
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default=None, help="设备 IP(可选; 不填则用上次界面里设置的, 或留空在网页里填)")
+    ap.add_argument("--host", default="127.0.0.1", help="监听地址(默认 127.0.0.1; NAS 容器可用 0.0.0.0)")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--no-autostart", action="store_true", help="启动时不自动置顶 matrixclock/weather 或启动 agent")
     args = ap.parse_args()
+    Handler.bind_host = args.host
+    _no_autostart = args.no_autostart
     raw = args.device if args.device is not None else load_device()
     Handler.device = valid_device(raw)       # 私网 IPv4 校验; 非法则视为未设置
     if raw and not Handler.device:
         print(f"警告: 设备地址 {raw!r} 不是有效私网 IPv4, 已忽略 — 请在网页里填")
     if args.device is not None and Handler.device:
         save_device(Handler.device)          # 命令行显式指定且合法时也记住
-    apply_transport(load_transport())
+    tcfg = load_transport()
+    apply_transport(tcfg)
     # 启动时清掉设备上本工具插件的残留组件(都处于"未运行"状态), 使 DIY 组件显示与开关一致
     if Handler.device:
         cl = device_get(Handler.device, "/api/customList")
@@ -580,8 +769,10 @@ def main():
                     core.push(Handler.device, name, {}, force=True)
                 except Exception:
                     pass
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"pixbar_panel -> http://127.0.0.1:{args.port}  (device {Handler.device or '未设置 — 在网页里填'})")
+    if not args.no_autostart and (Handler.device or tcfg.get("transport") == "mqtt"):
+        bootstrap_pinned_apps(Handler.device)
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"pixbar_panel -> http://{args.host}:{args.port}  (device {Handler.device or '未设置 — 在网页里填'})")
     print(f"plugins: {', '.join(RUNNERS) or '(none)'}")
     print("Ctrl+C 停止")
     try:
@@ -589,6 +780,7 @@ def main():
     except KeyboardInterrupt:
         for r in RUNNERS.values():
             r.stop_run()
+        _stop_mqtt_subscriber()
         print("\nstopped")
 
 

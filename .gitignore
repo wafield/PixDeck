@@ -22,6 +22,8 @@ web/node_modules/
 
 # 本地运行配置(设备 IP 等)
 .pixbar.json
+.agent_mqtt.json
+.pixdeck_agent_state.json
 
 # 文档仅留本地, 不发布到 GitHub
 docs/

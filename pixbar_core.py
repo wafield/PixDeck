@@ -22,7 +22,7 @@
 
 参考: 主流看 plugins/stock 或 sysmon; 附属看 plugins/reminder、hourly、songchange。
 """
-import json, os, threading, time, unicodedata, importlib.util, urllib.request
+import json, os, threading, time, unicodedata, importlib.util, urllib.parse, urllib.request
 
 # ---- 组件抢占 (附属推送插件用) ----
 # 附属插件触发时"抢占"宿主组件 N 秒: 这期间宿主对该组件的 push 自动丢弃, 显示附属内容;
@@ -64,6 +64,77 @@ def push(device, app, frame, force=False):
                                  data=body.encode(), headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=10) as r:
         r.read()
+
+
+def switch_diy_app(device, app):
+    """切换设备当前显示的 DIY 组件(支持 HTTP 与 MQTT)。"""
+    if _transport["mode"] == "mqtt" and _transport["publisher"]:
+        _transport["publisher"].publish(
+            f"{_transport['prefix']}/switchDiyApp",
+            json.dumps({"name": app}),
+            retain=False,
+        )
+        return
+    req = urllib.request.Request(
+        f"http://{device}/api/switchDiyApp?name={urllib.parse.quote(app)}",
+        data=b"",
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        r.read()
+
+
+def delete_app(device, app):
+    """从设备 DIY 组件列表删除 app(发送空对象 {})。"""
+    push(device, app, {}, force=True)
+
+
+def set_brightness(device, level, low=30, mid=60, high=100):
+    """通过设备 HTTP /setConfig 设置亮度档位(low/mid/high)。"""
+    if level not in ("low", "mid", "high"):
+        raise ValueError(f"invalid brightness level: {level!r}")
+    if not device:
+        raise RuntimeError("device IP is not known yet")
+    payload = {
+        "brightness": {
+            "level": level,
+            "low": int(low),
+            "mid": int(mid),
+            "high": int(high),
+        }
+    }
+    req = urllib.request.Request(
+        f"http://{device}/setConfig",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.load(r)
+
+
+_remote_agent_lock = threading.Lock()
+_remote_agent_states = {}
+
+
+def update_remote_agent_state(host_id, data):
+    """写入或更新某台主机上报的 Antigravity 状态快照。"""
+    if not host_id or not isinstance(data, dict):
+        return
+    with _remote_agent_lock:
+        _remote_agent_states[str(host_id)] = data
+
+
+def get_remote_agent_states():
+    """返回所有主机上报的 Antigravity 状态浅拷贝。"""
+    with _remote_agent_lock:
+        return dict(_remote_agent_states)
+
+
+def clear_remote_agent_states():
+    """清空远程主机状态缓存(测试用)。"""
+    with _remote_agent_lock:
+        _remote_agent_states.clear()
 
 
 def inject(device, host, frame, duration):

@@ -19,7 +19,7 @@ DESC = "按真实天气把整屏变成天空：晴/多云/雨/雪/雾/雷的动�
 DEFAULT_INTERVAL = 1
 ITEMS = ["weather"]
 OPTIONS = [{"key": "location", "label": "城市", "type": "search", "endpoint": "/api/geocode",
-            "default": "39.9075|116.3972|北京, 北京市, 中国"}]
+            "default": "37.33939|-121.89496|San Jose, California, United States"}]
 
 W, H = 52, 16
 TICK = 0.12
