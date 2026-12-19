@@ -210,7 +210,7 @@ PLUGINS = {m.APP: m for m in _ALL if not getattr(m, "ATTACH", False)}        # �
 ATTACH_TYPES = {m.APP: m for m in _ALL if getattr(m, "ATTACH", False)}       # 附属推送类型(模板)
 
 DEFAULT_CLOCK_APP = "matrixclock"
-PINNED_APPS = ["matrixclock", "weather", "stock", "sysmon"]
+PINNED_APPS = ["matrixclock", "stock", "sysmon"]
 AUTO_START_APPS = ["agent"]
 
 
@@ -722,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def bootstrap_pinned_apps(device):
-    """按固定顺序置顶常驻插件 (#1 matrixclock, #2 weather, #3 stock, #4 sysmon) 并启动临时自管插件 (agent)。"""
+    """按固定顺序置顶常驻插件 (#1 matrixclock, #2 stock, #3 sysmon) 并启动临时自管插件 (agent)。"""
     if not device and core._transport.get("mode") != "mqtt":
         return
     for app in PINNED_APPS:

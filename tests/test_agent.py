@@ -322,7 +322,6 @@ class TestCoreAndPinning(unittest.TestCase):
 
         fake_runners = {
             "matrixclock": _FakeRunner("matrixclock"),
-            "weather": _FakeRunner("weather"),
             "stock": _FakeRunner("stock"),
             "sysmon": _FakeRunner("sysmon"),
             "agent": _FakeRunner("agent"),
@@ -337,8 +336,6 @@ class TestCoreAndPinning(unittest.TestCase):
             [
                 ("push_once", "matrixclock"),
                 ("start", "matrixclock"),
-                ("push_once", "weather"),
-                ("start", "weather"),
                 ("push_once", "stock"),
                 ("start", "stock"),
                 ("push_once", "sysmon"),
