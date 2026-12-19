@@ -506,6 +506,99 @@ class TestCoreAndPinning(unittest.TestCase):
                 mock.patch.object(sysmon_plugin.time, "sleep"):
             self.assertEqual(sysmon_plugin.get_cpu(proc_stat="/proc/stat", sample_delay=0.01), 25)
 
+    def test_pinned_duration_enforced_in_core_push(self):
+        pub_calls = []
+
+        class _FakePub:
+            def publish(self, topic, payload, retain=None):
+                pub_calls.append((topic, json.loads(payload)))
+            def close(self):
+                pass
+
+        core._transport.update({"mode": "mqtt", "publisher": _FakePub(), "prefix": "ulanzi_2c9d"})
+        core.set_pinned_apps(["matrixclock", "stock", "sysmon"])
+        try:
+            core.push("192.168.1.9", "stock", {"duration": 7, "text": []})
+            core.push("192.168.1.9", "stock", {}, force=True)
+            core.push("192.168.1.9", "notice", {"duration": 5, "text": []})
+        finally:
+            core.set_pinned_apps([])
+
+        self.assertEqual(pub_calls[0], ("ulanzi_2c9d/custom/stock", {"duration": core.PINNED_DURATION, "text": []}))
+        self.assertEqual(pub_calls[1], ("ulanzi_2c9d/custom/stock", {}))
+        self.assertEqual(pub_calls[2], ("ulanzi_2c9d/custom/notice", {"duration": 5, "text": []}))
+
+    def test_schedule_repin_skips_when_all_pinned_present(self):
+        panel = _load_module("pixbar_panel_repin_test", "pixbar_panel.py")
+        panel.Handler.device = "192.168.1.9"
+
+        # Case 1: all pinned apps present -> skip bootstrap
+        panel._last_repin_at = 0.0
+        with mock.patch.object(panel, "device_get", return_value={"apps": ["matrixclock", "stock", "sysmon"]}), \
+                mock.patch.object(panel, "bootstrap_pinned_apps") as boot_m, \
+                mock.patch.object(panel.time, "sleep"):
+            panel._schedule_repin(delay=0)
+            time.sleep(0.05)
+            boot_m.assert_not_called()
+
+        # Case 2: missing pinned app -> run bootstrap
+        panel._last_repin_at = 0.0
+        with mock.patch.object(panel, "device_get", return_value={"apps": ["matrixclock"]}), \
+                mock.patch.object(panel, "bootstrap_pinned_apps") as boot_m, \
+                mock.patch.object(panel.time, "sleep"):
+            panel._schedule_repin(delay=0)
+            time.sleep(0.05)
+            boot_m.assert_called_once_with("192.168.1.9")
+
+    def test_runner_switches_for_temp_app_not_pinned(self):
+        panel = _load_module("pixbar_panel_runner_sw_test", "pixbar_panel.py")
+        panel.RUNNERS["matrixclock"].active = True
+        try:
+            temp_r = panel.RUNNERS["notice"]
+            pinned_r = panel.RUNNERS["stock"]
+            with mock.patch.object(panel.core, "loop_callable", return_value=lambda **kw: kw["stop"].wait(1)), \
+                    mock.patch.object(panel, "_switch_later") as sw_later_m:
+                pinned_r.start("192.168.1.9", 7)
+                sw_later_m.assert_not_called()
+                pinned_r.stop_run()
+
+                temp_r.start("192.168.1.9", 5)
+                sw_later_m.assert_called_once_with("192.168.1.9", "notice", delay=0.35)
+
+            with mock.patch.object(panel.core, "switch_diy_app") as sw_m, \
+                    mock.patch.object(panel.core, "push") as push_m:
+                temp_r.stop_run("192.168.1.9")
+                sw_m.assert_called_once_with("192.168.1.9", "matrixclock")
+                push_m.assert_called_once_with("192.168.1.9", "notice", {}, force=True)
+        finally:
+            panel.RUNNERS["matrixclock"].active = False
+
+    def test_reconcile_switches_back_only_when_temp_removed(self):
+        panel = _load_module("pixbar_panel_reconcile_test", "pixbar_panel.py")
+        panel.RUNNERS["matrixclock"].active = True
+        panel.RUNNERS["stock"].active = True
+        panel.RUNNERS["sysmon"].active = True
+        panel.RUNNERS["notice"].active = False
+        panel._pushonce_at.pop("notice", None)
+        try:
+            with mock.patch.object(panel.core, "push") as push_m, \
+                    mock.patch.object(panel.core, "switch_diy_app") as sw_m:
+                kept = panel.reconcile("192.168.1.9", ["matrixclock", "stock", "sysmon"])
+                self.assertEqual(kept, ["matrixclock", "stock", "sysmon"])
+                push_m.assert_not_called()
+                sw_m.assert_not_called()
+
+            with mock.patch.object(panel.core, "push") as push_m, \
+                    mock.patch.object(panel.core, "switch_diy_app") as sw_m:
+                kept = panel.reconcile("192.168.1.9", ["matrixclock", "stock", "sysmon", "notice"])
+                self.assertEqual(kept, ["matrixclock", "stock", "sysmon"])
+                push_m.assert_called_once_with("192.168.1.9", "notice", {}, force=True)
+                sw_m.assert_called_once_with("192.168.1.9", "matrixclock")
+        finally:
+            panel.RUNNERS["matrixclock"].active = False
+            panel.RUNNERS["stock"].active = False
+            panel.RUNNERS["sysmon"].active = False
+
 
 if __name__ == "__main__":
     unittest.main()

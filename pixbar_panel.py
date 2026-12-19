@@ -73,8 +73,25 @@ _last_repin_at = 0.0
 RELAY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
+def _is_temp_app(app):
+    """是否为临时组件(非置顶且非后台自管常驻插件)。"""
+    return app not in PINNED_APPS and app not in AUTO_START_APPS
+
+
+def _switch_later(device, app, delay=0.35):
+    """延迟切到临时组件, 给首帧注册留出时间。"""
+    def _run():
+        time.sleep(delay)
+        try:
+            core.switch_diy_app(device, app)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _schedule_repin(delay=1.5):
-    """设备 MQTT 上线时防抖重钉常驻组件(至少间隔 10s)。"""
+    """设备 MQTT 上线时防抖重钉常驻组件(至少间隔 10s)。仅在缺少置顶组件时重钉, 不打断当前查看。"""
     global _last_repin_at
     now = time.monotonic()
     with _repin_lock:
@@ -84,6 +101,10 @@ def _schedule_repin(delay=1.5):
 
     def _run():
         time.sleep(delay)
+        if Handler.device:
+            cl = device_get(Handler.device, "/api/customList")
+            if isinstance(cl, dict) and all(a in (cl.get("apps") or []) for a in PINNED_APPS):
+                return
         bootstrap_pinned_apps(Handler.device)
 
     threading.Thread(target=_run, daemon=True).start()
@@ -281,6 +302,8 @@ class Runner:
             kwargs=dict(device=device, interval=interval, stop=self.stop, log=self._emit, options=self.options),
             daemon=True)
         self.thread.start()
+        if _is_temp_app(self.mod.APP):
+            _switch_later(device, self.mod.APP, delay=0.35)
 
     def set_interval(self, iv, device=None):
         """设置轮播间隔并持久化。运行中则软重启线程(不删设备组件, 无空白)以套用新间隔。"""
@@ -328,6 +351,12 @@ class Runner:
             self._emit(f"{ts}  no data: {item}"); return
         try:
             core.push(device, self.mod.APP, res[0]); self._emit(f"{ts}  (once) {res[1]}")
+            if _is_temp_app(self.mod.APP):
+                time.sleep(0.2)
+                try:
+                    core.switch_diy_app(device, self.mod.APP)
+                except Exception:
+                    pass
         except Exception as e:
             self._emit(f"{ts}  push fail: {e}")
 
@@ -400,6 +429,8 @@ class Attachment:
                         stop=self.stop, log=self._emit, inject=inject),
             daemon=True)
         self.thread.start()
+        if _is_temp_app(self.mod.APP):
+            _switch_later(device, self.mod.APP, delay=0.35)
 
     def stop_run(self):
         self.active = False
@@ -429,19 +460,27 @@ def attach_types_info():
 
 def reconcile(device, apps):
     """删除设备上'未运行且非近期预览'的本工具组件, 使 DIY 组件始终 = 真正开着的插件。
-    返回对账后仍在设备上的组件名列表。"""
+    若有过期临时组件被删除且默认时钟在跑, 切回默认时钟; 否则不打断当前显示。"""
     now = time.monotonic()
     kept = []
+    removed_temp = False
     for name in apps:
         stale = (name in PLUGINS and not RUNNERS[name].running()
                  and now - _pushonce_at.get(name, 0) > PUSHONCE_GRACE)
         if stale:
             try:
                 core.push(device, name, {}, force=True)
+                if name not in PINNED_APPS:
+                    removed_temp = True
                 continue
             except Exception:
                 pass
         kept.append(name)
+    if removed_temp and DEFAULT_CLOCK_APP in RUNNERS and RUNNERS[DEFAULT_CLOCK_APP].running():
+        try:
+            core.switch_diy_app(device, DEFAULT_CLOCK_APP)
+        except Exception:
+            pass
     return kept
 
 
@@ -660,6 +699,11 @@ class Handler(BaseHTTPRequestHandler):
             frame = core.bitmap_frame(flat, w=52, h=16, duration=duration)
             try:
                 core.push(Handler.device, "canvas", frame, force=True)
+                time.sleep(0.2)
+                try:
+                    core.switch_diy_app(Handler.device, "canvas")
+                except Exception:
+                    pass
                 return self._send(200, json.dumps({"ok": True}))
             except Exception as e:
                 return self._send(200, json.dumps({"ok": False, "error": str(e)}))
@@ -723,6 +767,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def bootstrap_pinned_apps(device):
     """按固定顺序置顶常驻插件 (#1 matrixclock, #2 stock, #3 sysmon) 并启动临时自管插件 (agent)。"""
+    core.set_pinned_apps(PINNED_APPS)
     if not device and core._transport.get("mode") != "mqtt":
         return
     for app in PINNED_APPS:
@@ -760,6 +805,7 @@ def main():
         save_device(Handler.device)          # 命令行显式指定且合法时也记住
     tcfg = load_transport()
     apply_transport(tcfg)
+    core.set_pinned_apps(PINNED_APPS)
     # 启动时清掉设备上本工具插件的残留组件(都处于"未运行"状态), 使 DIY 组件显示与开关一致
     if Handler.device:
         cl = device_get(Handler.device, "/api/customList")

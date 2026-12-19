@@ -49,6 +49,16 @@ def configure_transport(mode="http", broker_host="", broker_port=1883, prefix=""
     _transport.update({"mode": mode, "publisher": pub, "prefix": prefix, "retain": retain})
 
 
+PINNED_DURATION = 86400
+_pinned_apps = set()
+
+
+def set_pinned_apps(apps):
+    """登记常驻置顶组件名; 这些组件推帧时自动拉长 duration 防止设备 TTL 过期踢回 #1。"""
+    _pinned_apps.clear()
+    _pinned_apps.update(apps or ())
+
+
 def push(device, app, frame, force=False):
     """把一帧画面发到设备 DIY 组件 app。app 正被附属抢占且非 force 时, 丢弃本次推送。
     传输为 mqtt 时发布到 <prefix>/custom/<app>, 否则 POST 到设备 HTTP。"""
@@ -56,7 +66,15 @@ def push(device, app, frame, force=False):
         with _preempt_lock:
             if _preempt.get(app, 0) > time.monotonic():
                 return
-    body = json.dumps(frame)
+    out = frame
+    if frame and isinstance(frame, dict) and app in _pinned_apps:
+        out = dict(frame)
+        try:
+            cur_dur = int(out.get("duration") or 0)
+        except (TypeError, ValueError):
+            cur_dur = 0
+        out["duration"] = max(cur_dur, PINNED_DURATION)
+    body = json.dumps(out)
     if _transport["mode"] == "mqtt" and _transport["publisher"]:
         _transport["publisher"].publish(f"{_transport['prefix']}/custom/{app}", body)
         return

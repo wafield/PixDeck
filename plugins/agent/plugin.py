@@ -254,8 +254,9 @@ def scan(source=None):
 
 def render(sessions, subs, busy, phase, interval, blocked=False):
     """生成 52x16 设备帧字典。"""
+    dur = max(int(interval or 1), 15)
     if sessions == 0:
-        return {"duration": interval, "text": [
+        return {"duration": dur, "text": [
             {"content": "IDLE", "fontHeight": 10, "x": -1000, "y": 3,
              "align": "center", "rect": [0, 0, 52, 16], "color": GRAY}]}
     color = RED if blocked else (GREEN if busy else WHITE)
@@ -278,7 +279,7 @@ def render(sessions, subs, busy, phase, interval, blocked=False):
         draw.append({"df": [(SCANX0 + SCANX1) // 2, 7, 2, 2, GRAY]})
     for k in range(min(subs, 10)):                 # 底部子agent 黄点
         draw.append({"df": [SCANX0 + k * 3, 13, 2, 2, SUBC]})
-    return {"duration": interval, "text": text, "draw": draw}
+    return {"duration": dur, "text": text, "draw": draw}
 
 
 def frame_for(item, interval):
